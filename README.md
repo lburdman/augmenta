@@ -99,7 +99,7 @@ for t in augmenta_vault_keys augmenta_vault_items; do
 done
 ```
 
-Use your own table names if you override `VAULT_KEYS_TABLE` / `VAULT_ITEMS_TABLE`. Note that the service still needs `DescribeTable`, `PutItem`/`BatchWriteItem` and `GetItem` access.
+Use your own table names if you override `VAULT_KEYS_TABLE` / `VAULT_ITEMS_TABLE`. Note that the service still needs `DescribeTable`, `BatchWriteItem` and `GetItem` access (see "Production setup" below).
 
 **TTL and `expiresAt`.** When mappings are stored, `expiresAt = now + ttlSeconds` (Unix seconds), where `ttlSeconds` is the TTL passed in by the calling request flow. The same `expiresAt` is written to the key item and to every token item. Expiry is enforced **on read, in application code**: `GetOriginal` returns a `token expired` error when the current time is greater than `expiresAt` of the key item or of the token item. The code does **not** enable DynamoDB native TTL, so expired items are never deleted automatically and remain in the tables (still encrypted) until removed by other means. Optionally, you can enable native TTL on both tables so DynamoDB purges expired items (this is not done by the service):
 
@@ -115,6 +115,49 @@ aws dynamodb update-time-to-live \
 - **Region and credentials are hardcoded.** `initClient` in `internal/vault/dynamo.go` always uses region `us-east-1` and static dummy credentials (`dummy`/`dummy`), regardless of `AWS_REGION`, `AWS_ACCESS_KEY_ID` or an instance/task role. This works for DynamoDB Local only. Using the vault against real AWS DynamoDB requires a code change, which is not covered here.
 - **`dev` encryption mode is for development only.** DEKs are wrapped with a static AES-256 master key supplied through an environment variable, with no rotation or KMS-backed protection. `dev` is the only mode implemented: any other `VAULT_ENCRYPTION_MODE` value is not rejected at startup, but storing and reading mappings then fails with an `unsupported encryption mode` error.
 - Losing or changing `VAULT_MASTER_KEY_B64` makes previously stored DEKs, and therefore all stored mappings, undecryptable.
+
+### Production setup
+
+> **The current version of the service only works against DynamoDB Local.** The client always signs requests with dummy credentials and region `us-east-1`, and the only implemented encryption mode (`dev`) is not suitable for production (see the caveats above). The service therefore **cannot** use a real AWS DynamoDB account today, even with pre-provisioned tables and a correct IAM role: its first `DescribeTable` call would be rejected. This section describes how to provision the AWS side so it is ready once those two gaps are closed.
+
+Using the vault in production requires, in addition to the steps below:
+
+1. A code change so the DynamoDB client honors the environment's region and the default AWS credential chain (env vars, instance/task role) instead of the hardcoded values.
+2. A production-grade encryption mode (for example, KMS-backed wrapping of DEKs) selectable through `VAULT_ENCRYPTION_MODE`. None exists yet.
+
+**1. Create the tables** (without `--endpoint-url`, in your target region), using the same command and schema as in "Table creation" above, adjusted for AWS:
+
+```bash
+for t in augmenta_vault_keys augmenta_vault_items; do
+  aws dynamodb create-table \
+    --table-name "$t" \
+    --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S \
+    --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE \
+    --billing-mode PAY_PER_REQUEST \
+    --region <your-region>
+  aws dynamodb wait table-exists --table-name "$t" --region <your-region>
+done
+```
+
+Optionally enable native TTL on `expiresAt` as shown above, and consider point-in-time recovery and encryption at rest with a customer-managed key.
+
+**2. Grant least-privilege IAM access.** The service calls only `DescribeTable` (startup), `BatchWriteItem` (`PutMappings`) and `GetItem` (`GetOriginal`). Note that `dynamodb:BatchWriteItem` and `dynamodb:PutItem` are separate IAM actions: a policy granting only `PutItem` does **not** allow the `BatchWriteItem` call. Do not grant `CreateTable` when the tables are pre-provisioned.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["dynamodb:DescribeTable", "dynamodb:BatchWriteItem", "dynamodb:GetItem"],
+    "Resource": [
+      "arn:aws:dynamodb:<region>:<account-id>:table/augmenta_vault_keys",
+      "arn:aws:dynamodb:<region>:<account-id>:table/augmenta_vault_items"
+    ]
+  }]
+}
+```
+
+**3. Configure the service.** Set `VAULT_BACKEND=dynamodb`, the table names if customized, and a `VAULT_TIMEOUT_MS` (for example `2000`) so calls do not hang. Do not set `DYNAMODB_ENDPOINT` to a DynamoDB Local address. Provide `VAULT_MASTER_KEY_B64` from a secrets manager, never from the repository, and back it up: losing it makes all stored mappings unrecoverable.
 
 ### Try the Augmenta Tokenization Demo UI
 1. Navigate to Web Gateway: [http://localhost:3000](http://localhost:3000)
