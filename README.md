@@ -50,7 +50,7 @@ The ingestion service (`services/ingestion-go`) reads the following environment 
 | Variable | Required | Default (in code) | Description | Value in `docker-compose.yml` |
 |----------|----------|-------------------|-------------|-------------------------------|
 | `VAULT_BACKEND` | Yes, to enable the vault | unset (no vault is initialized) | Must be exactly `dynamodb` to initialize the DynamoDB vault. | `dynamodb` |
-| `DYNAMODB_ENDPOINT` | No | `http://dynamodb:8000` | DynamoDB endpoint URL. | `http://dynamodb:8000` |
+| `DYNAMODB_ENDPOINT` | No | `http://dynamodb:8000` (when unset) | DynamoDB endpoint URL. Set it to an empty value (`DYNAMODB_ENDPOINT=`) to use real AWS DynamoDB with the SDK default region and credential chain. | `http://dynamodb:8000` |
 | `VAULT_MASTER_KEY_B64` | Yes (when `VAULT_BACKEND=dynamodb`) | none | Base64 (standard encoding) of exactly 32 bytes. The service exits at startup if it is missing, not valid base64, or not 32 bytes. | `${VAULT_MASTER_KEY_B64}` (from your shell) |
 | `VAULT_ENCRYPTION_MODE` | No | `dev` | Only `dev` is implemented (see caveats below). | `dev` |
 | `VAULT_KEYS_TABLE` | No | `augmenta_vault_keys` | Table holding the wrapped DEKs. | `augmenta_vault_keys` |
@@ -127,18 +127,17 @@ done
 ```
 
 **Caveats and current limitations.**
-- **Region and credentials are hardcoded.** `initClient` in `internal/vault/dynamo.go` always uses region `us-east-1` and static dummy credentials (`dummy`/`dummy`), regardless of `AWS_REGION`, `AWS_ACCESS_KEY_ID` or an instance/task role. This works for DynamoDB Local only. Using the vault against real AWS DynamoDB requires a code change, which is not covered here.
+- **Region and credentials come from the environment.** The client uses the AWS SDK default configuration (`AWS_REGION`, shared config/profile, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, SSO, task/instance role).
+  - With `DYNAMODB_ENDPOINT` empty (real AWS), a region is required and credentials are never replaced by dummy ones: a missing region fails at startup and missing credentials fail on the first call.
+  - With a custom `DYNAMODB_ENDPOINT` (DynamoDB Local, any host or IP), a missing region defaults to `us-east-1` and, if the SDK chain cannot produce usable credentials, dummy credentials are used, so DynamoDB Local keeps working with no AWS configuration.
 - **`dev` encryption mode is for development only.** DEKs are wrapped with a static AES-256 master key supplied through an environment variable, with no rotation or KMS-backed protection. `dev` is the only mode implemented: any other `VAULT_ENCRYPTION_MODE` value is not rejected at startup, but storing and reading mappings then fails with an `unsupported encryption mode` error.
 - Losing or changing `VAULT_MASTER_KEY_B64` makes previously stored DEKs, and therefore all stored mappings, undecryptable.
 
 ### Production setup
 
-> **The current version of the service only works against DynamoDB Local.** The client always signs requests with dummy credentials and region `us-east-1`, and the only implemented encryption mode (`dev`) is not suitable for production (see the caveats above). The service therefore **cannot** use a real AWS DynamoDB account today, even with pre-provisioned tables and a correct IAM role: its first `DescribeTable` call would be rejected. This section describes how to provision the AWS side so it is ready once those two gaps are closed.
+> **The DynamoDB client can talk to real AWS DynamoDB, but the only implemented encryption mode (`dev`) is not suitable for production** (see the caveats above). This section describes how to provision the AWS side so it is ready once a production encryption mode exists.
 
-Using the vault in production requires, in addition to the steps below:
-
-1. A code change so the DynamoDB client honors the environment's region and the default AWS credential chain (env vars, instance/task role) instead of the hardcoded values.
-2. A production-grade encryption mode (for example, KMS-backed wrapping of DEKs) selectable through `VAULT_ENCRYPTION_MODE`. None exists yet.
+Using the vault in production requires, in addition to the steps below, a production-grade encryption mode (for example, KMS-backed wrapping of DEKs) selectable through `VAULT_ENCRYPTION_MODE`. None exists yet.
 
 **1. Create the tables** (without `--endpoint-url`, in your target region), using the same command and schema as in "Table creation" above, adjusted for AWS:
 
@@ -173,7 +172,7 @@ Optionally enable native TTL on `expiresAt` (AWS form shown in "TTL and `expires
 }
 ```
 
-**3. Configure the service.** Set `VAULT_BACKEND=dynamodb`, `VAULT_KEYS_TABLE` / `VAULT_ITEMS_TABLE` if you customized the table names, and a `VAULT_TIMEOUT_MS` (for example `2000`) so calls do not hang. `DYNAMODB_ENDPOINT` must point at a real endpoint or be overridden deliberately: when unset, the code defaults it to `http://dynamodb:8000` (the Compose DynamoDB Local), and there is no way to leave it empty through the environment, so even this step needs the code change from item 1 above.
+**3. Configure the service.** Set `VAULT_BACKEND=dynamodb`, `VAULT_KEYS_TABLE` / `VAULT_ITEMS_TABLE` if you customized the table names, and a `VAULT_TIMEOUT_MS` (for example `2000`) so calls do not hang. For real AWS DynamoDB set `DYNAMODB_ENDPOINT=` (explicitly empty; when the variable is unset the service defaults to `http://dynamodb:8000`, the Compose DynamoDB Local), set `AWS_REGION`, and provide credentials through the default AWS chain (task/instance role, `AWS_PROFILE`, or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`).
 
 **Encryption mode: what exists today.**
 

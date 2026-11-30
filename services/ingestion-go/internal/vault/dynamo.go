@@ -48,26 +48,79 @@ type DynamoVault struct {
 	encMode    string
 }
 
-func initClient(endpointURL string) *dynamodb.Client {
-	// For Local DynamoDB we use dummy credentials and a custom endpoint
-	cfg, err := config.LoadDefaultConfig(context.TODO(),
-		config.WithRegion("us-east-1"),
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("dummy", "dummy", "")),
-	)
+const (
+	// defaultLocalRegion is only used with a custom endpoint (DynamoDB Local)
+	// when the environment does not configure any region.
+	defaultLocalRegion = "us-east-1"
+	// localCredentialsTimeout bounds credential resolution when using a custom endpoint.
+	localCredentialsTimeout = 3 * time.Second
+)
+
+// loadAWSConfig resolves the AWS SDK configuration.
+//
+// With an empty endpointURL the vault targets real AWS DynamoDB: region and
+// credentials come strictly from the SDK default chain (AWS_REGION, shared
+// config/profile, env credentials, SSO, task/instance role). A missing region
+// is an error, and credential problems surface on the first call (fail closed).
+//
+// With a custom endpointURL (DynamoDB Local or any other non-default endpoint)
+// the SDK chain is still honored, but the setup stays usable without any AWS
+// configuration: a missing region defaults to us-east-1 and, if the chain cannot
+// produce usable credentials, dummy credentials are used (DynamoDB Local does
+// not validate them).
+func loadAWSConfig(ctx context.Context, endpointURL string) (aws.Config, error) {
+	cfg, err := config.LoadDefaultConfig(ctx)
+	if endpointURL == "" {
+		if err != nil {
+			return aws.Config{}, fmt.Errorf("unable to load SDK config: %w", err)
+		}
+		if cfg.Region == "" {
+			return aws.Config{}, fmt.Errorf("AWS region is not set: configure AWS_REGION (or a region in the AWS profile) when DYNAMODB_ENDPOINT is empty")
+		}
+		return cfg, nil
+	}
+
 	if err != nil {
-		log.Fatalf("unable to load SDK config, %v", err)
+		// Broken shared config (e.g. AWS_PROFILE naming a missing profile):
+		// a custom endpoint does not need it, so use a minimal local config.
+		cfg = aws.Config{Region: os.Getenv("AWS_REGION")}
+	}
+	if cfg.Region == "" {
+		cfg.Region = defaultLocalRegion
+	}
+
+	usable := false
+	if cfg.Credentials != nil {
+		rctx, cancel := context.WithTimeout(ctx, localCredentialsTimeout)
+		creds, rerr := cfg.Credentials.Retrieve(rctx)
+		cancel()
+		usable = rerr == nil && creds.HasKeys()
+	}
+	if !usable {
+		cfg.Credentials = credentials.NewStaticCredentialsProvider("dummy", "dummy", "")
+	}
+	return cfg, nil
+}
+
+func initClient(ctx context.Context, endpointURL string) (*dynamodb.Client, error) {
+	cfg, err := loadAWSConfig(ctx, endpointURL)
+	if err != nil {
+		return nil, err
 	}
 
 	return dynamodb.NewFromConfig(cfg, func(o *dynamodb.Options) {
 		if endpointURL != "" {
 			o.BaseEndpoint = aws.String(endpointURL)
 		}
-	})
+	}), nil
 }
 
 // NewDynamoVault initializes the DynamoDB client and ensures the dual tables exist.
 func NewDynamoVault(ctx context.Context, endpointURL, keysTable, itemsTable string, timeout time.Duration, masterKey []byte, encMode string) (*DynamoVault, error) {
-	client := initClient(endpointURL)
+	client, err := initClient(ctx, endpointURL)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize DynamoDB client: %w", err)
+	}
 	v := &DynamoVault{
 		client:     client,
 		keysTable:  keysTable,
