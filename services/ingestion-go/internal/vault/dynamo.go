@@ -72,18 +72,29 @@ func EndpointFromEnv() string {
 	return endpoint
 }
 
-// isLocalEndpoint reports whether the endpoint is DynamoDB Local: the host is
-// localhost, a loopback IP, or the Compose service name "dynamodb". This is
-// decided purely from configuration. Any other endpoint (including private
-// hostnames such as VPC endpoints) is treated as real AWS.
+// composeServiceName and composeServicePort identify the DynamoDB Local
+// container of the Compose stack.
+const (
+	composeServiceName = "dynamodb"
+	composeServicePort = "8000"
+)
+
+// isLocalEndpoint reports whether the endpoint is a plain-http DynamoDB Local:
+// the scheme is http AND the host is localhost or a loopback IP (any port), or
+// exactly the Compose service "dynamodb" on port 8000. There is no other switch
+// for local mode. Everything else (any https endpoint, private hostnames such as
+// VPC endpoints, "dynamodb" on another port or without a port) is real AWS.
 func isLocalEndpoint(endpointURL string) bool {
 	u, err := url.Parse(endpointURL)
-	if err != nil {
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
-	if host == "localhost" || host == "dynamodb" {
+	if host == "localhost" {
 		return true
+	}
+	if host == composeServiceName {
+		return u.Port() == composeServicePort
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
@@ -120,7 +131,7 @@ func loadAWSConfig(ctx context.Context, endpointURL string) (aws.Config, error) 
 		return aws.Config{}, fmt.Errorf("unable to load SDK config: %w", err)
 	}
 	if cfg.Region == "" {
-		return aws.Config{}, fmt.Errorf("AWS region is not set: configure AWS_REGION (or a region in the AWS profile) unless DYNAMODB_ENDPOINT is local (localhost, a loopback IP or http://dynamodb:8000)")
+		return aws.Config{}, fmt.Errorf("AWS region is not set: configure AWS_REGION (or a region in the AWS profile) unless DYNAMODB_ENDPOINT is a local http endpoint (localhost, a loopback IP or http://dynamodb:8000)")
 	}
 	return cfg, nil
 }

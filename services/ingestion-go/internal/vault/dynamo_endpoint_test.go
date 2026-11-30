@@ -104,31 +104,211 @@ func TestDocumentedEndpointCases(t *testing.T) {
 	}
 }
 
+// composeServiceEnv returns the environment variables that a docker-compose file
+// gives to one service, read from the list form ("- KEY=VALUE") of its
+// "environment:" key. It is a small line-based parser scoped to that service's
+// block (no YAML dependency). found is false when the variable is absent.
+//
+// A list item is a YAML scalar: quotes are only YAML quoting when they wrap the
+// whole item ("KEY=value"); quotes after "=" in a plain scalar are literal
+// characters of the value and are preserved.
+func composeServiceEnv(compose, service, key string) (value string, found bool) {
+	indentOf := func(l string) int { return len(l) - len(strings.TrimLeft(l, " ")) }
+	inServices, inService, inEnv := false, false, false
+	serviceIndent, envIndent := 0, 0
+	for _, line := range strings.Split(compose, "\n") {
+		line = strings.TrimRight(line, " \t\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		ind := indentOf(line)
+		switch {
+		case ind == 0:
+			inServices = trimmed == "services:"
+			inService, inEnv = false, false
+		case !inServices:
+		case inService && ind <= serviceIndent:
+			inService, inEnv = false, false
+			fallthrough
+		default:
+			if !inService && trimmed == service+":" {
+				inService, serviceIndent, inEnv = true, ind, false
+				continue
+			}
+			if !inService {
+				continue
+			}
+			if inEnv && ind <= envIndent {
+				inEnv = false
+			}
+			if !inEnv {
+				if trimmed == "environment:" {
+					inEnv, envIndent = true, ind
+				}
+				continue
+			}
+			item, ok := strings.CutPrefix(trimmed, "- ")
+			if !ok {
+				continue
+			}
+			item = strings.TrimSpace(item)
+			if n := len(item); n >= 2 && (item[0] == '"' || item[0] == '\'') && item[n-1] == item[0] {
+				item = item[1 : n-1] // quoting of the whole scalar only
+			}
+			k, v, ok := strings.Cut(item, "=")
+			if ok && k == key {
+				value, found = v, true
+			}
+		}
+	}
+	return value, found
+}
+
+func TestComposeServiceEnvParser(t *testing.T) {
+	const compose = `services:
+  other:
+    environment:
+      - DYNAMODB_ENDPOINT=http://dynamodb:8000
+  ingestion-go:
+    environment:
+      - PORT=8080
+      - DYNAMODB_ENDPOINT="http://dynamodb:8000"
+      - "WHOLE=value"
+      - EMPTY=
+    volumes:
+      - ./x:/x
+  third:
+    environment:
+      - ONLY_THIRD=1
+`
+	cases := []struct {
+		service, key, want string
+		found              bool
+	}{
+		{"ingestion-go", "PORT", "8080", true},
+		{"ingestion-go", "DYNAMODB_ENDPOINT", `"http://dynamodb:8000"`, true}, // literal quotes kept
+		{"ingestion-go", "WHOLE", "value", true},                             // whole-scalar quoting removed
+		{"ingestion-go", "EMPTY", "", true},
+		{"ingestion-go", "ONLY_THIRD", "", false},
+		{"other", "DYNAMODB_ENDPOINT", "http://dynamodb:8000", true},
+		{"third", "DYNAMODB_ENDPOINT", "", false},
+		{"missing", "PORT", "", false},
+	}
+	for _, tc := range cases {
+		got, found := composeServiceEnv(compose, tc.service, tc.key)
+		if got != tc.want || found != tc.found {
+			t.Errorf("%s/%s = (%q, %v), want (%q, %v)", tc.service, tc.key, got, found, tc.want, tc.found)
+		}
+	}
+}
+
+// The ingestion service itself, not any other service, must receive the local
+// DynamoDB endpoint explicitly, matching the code default.
 func TestComposeEndpointMatchesCodeDefault(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "docker-compose.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "DYNAMODB_ENDPOINT="+defaultLocalEndpoint+"\n") {
-		t.Errorf("docker-compose.yml must set DYNAMODB_ENDPOINT=%s explicitly", defaultLocalEndpoint)
+	got, found := composeServiceEnv(string(data), "ingestion-go", "DYNAMODB_ENDPOINT")
+	if !found {
+		t.Fatal("docker-compose.yml: ingestion-go must set DYNAMODB_ENDPOINT explicitly")
+	}
+	if got != defaultLocalEndpoint {
+		t.Errorf("docker-compose.yml: ingestion-go DYNAMODB_ENDPOINT = %q, want %q", got, defaultLocalEndpoint)
+	}
+	if !isLocalEndpoint(got) {
+		t.Errorf("compose endpoint %q must be classified as local", got)
 	}
 }
 
 func TestIsLocalEndpoint(t *testing.T) {
-	local := []string{"http://dynamodb:8000", "http://localhost:8000", "http://LOCALHOST", "http://127.0.0.1:8000", "http://[::1]:8000"}
-	for _, ep := range local {
-		if !isLocalEndpoint(ep) {
-			t.Errorf("%s should be local", ep)
+	cases := []struct {
+		endpoint string
+		local    bool
+	}{
+		{"", false},
+		{"http://dynamodb:8000", true},
+		{"http://localhost:8001", true},
+		{"http://LOCALHOST", true},
+		{"http://127.0.0.1:8000", true},
+		{"http://[::1]:8000", true},
+		{"https://dynamodb", false},
+		{"https://dynamodb:8000", false},
+		{"http://dynamodb", false},
+		{"http://dynamodb:8001", false},
+		{"https://localhost:8000", false},
+		{"https://dynamodb.eu-west-1.amazonaws.com", false},
+		{"https://vpce-1.dynamodb.eu-west-1.vpce.amazonaws.com", false},
+		{"http://192.168.1.20:8000", false},
+		{"http://ddb.internal.example.com:8000", false},
+		{"http://dynamodb.evil.example.com", false},
+		{"::bad::", false},
+	}
+	for _, tc := range cases {
+		if got := isLocalEndpoint(tc.endpoint); got != tc.local {
+			t.Errorf("isLocalEndpoint(%q) = %v, want %v", tc.endpoint, got, tc.local)
 		}
 	}
-	remote := []string{
-		"https://dynamodb.eu-west-1.amazonaws.com", "https://vpce-1.dynamodb.eu-west-1.vpce.amazonaws.com",
-		"http://192.168.1.20:8000", "http://ddb.internal.example.com:8000", "http://dynamodb.evil.example.com", "::bad::",
+}
+
+// Per endpoint, with and without a region: local endpoints get dummy credentials
+// and a default region; every other one uses the real chain and requires a region.
+func TestLoadAWSConfigByEndpoint(t *testing.T) {
+	cases := []struct {
+		name, endpoint string
+		local          bool
+	}{
+		{"empty endpoint", "", false},
+		{"compose service", "http://dynamodb:8000", true},
+		{"localhost", "http://localhost:8001", true},
+		{"https dynamodb host", "https://dynamodb", false},
+		{"public AWS endpoint", "https://dynamodb.eu-west-1.amazonaws.com", false},
+		{"private VPC endpoint", "https://vpce-0abc.dynamodb.eu-west-1.vpce.amazonaws.com", false},
 	}
-	for _, ep := range remote {
-		if isLocalEndpoint(ep) {
-			t.Errorf("%s must not be local", ep)
-		}
+	for _, tc := range cases {
+		t.Run(tc.name+"/no region", func(t *testing.T) {
+			cleanAWSEnv(t)
+			t.Setenv("AWS_ACCESS_KEY_ID", "AKIAREALCHAIN")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+			cfg, err := loadAWSConfig(context.Background(), tc.endpoint)
+			if !tc.local {
+				if err == nil || !strings.Contains(err.Error(), "region") {
+					t.Fatalf("want a clear missing-region error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Region != "us-east-1" {
+				t.Errorf("region = %q", cfg.Region)
+			}
+			creds, err := cfg.Credentials.Retrieve(context.Background())
+			if err != nil || creds.AccessKeyID != "dummy" {
+				t.Errorf("want dummy credentials, got %q, %v", creds.AccessKeyID, err)
+			}
+		})
+		t.Run(tc.name+"/region", func(t *testing.T) {
+			cleanAWSEnv(t)
+			t.Setenv("AWS_REGION", "eu-west-1")
+			t.Setenv("AWS_ACCESS_KEY_ID", "AKIAREALCHAIN")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+			cfg, err := loadAWSConfig(context.Background(), tc.endpoint)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Region != "eu-west-1" {
+				t.Errorf("region = %q", cfg.Region)
+			}
+			creds, err := cfg.Credentials.Retrieve(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := map[bool]string{true: "dummy", false: "AKIAREALCHAIN"}[tc.local]; creds.AccessKeyID != want {
+				t.Errorf("access key = %q, want %q", creds.AccessKeyID, want)
+			}
+		})
 	}
 }
 
