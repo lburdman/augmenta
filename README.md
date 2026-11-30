@@ -50,7 +50,7 @@ The ingestion service (`services/ingestion-go`) reads the following environment 
 | Variable | Required | Default (in code) | Description | Value in `docker-compose.yml` |
 |----------|----------|-------------------|-------------|-------------------------------|
 | `VAULT_BACKEND` | Yes, to enable the vault | unset (no vault is initialized) | Must be exactly `dynamodb` to initialize the DynamoDB vault. | `dynamodb` |
-| `DYNAMODB_ENDPOINT` | No | `http://dynamodb:8000` (when unset) | DynamoDB endpoint URL. Set it to an empty value (`DYNAMODB_ENDPOINT=`) to use real AWS DynamoDB with the SDK default region and credential chain. | `http://dynamodb:8000` |
+| `DYNAMODB_ENDPOINT` | No | `http://dynamodb:8000` (only when the variable is **unset**) | DynamoDB endpoint URL. **Unset** = Compose DynamoDB Local. **Set but empty** (`DYNAMODB_ENDPOINT=`) = standard AWS endpoint. Any other value = that URL (see the endpoint rules in the caveats below). | `http://dynamodb:8000` (set explicitly) |
 | `VAULT_MASTER_KEY_B64` | Yes (when `VAULT_BACKEND=dynamodb`) | none | Base64 (standard encoding) of exactly 32 bytes. The service exits at startup if it is missing, not valid base64, or not 32 bytes. | `${VAULT_MASTER_KEY_B64}` (from your shell) |
 | `VAULT_ENCRYPTION_MODE` | No | `dev` | Only `dev` is implemented (see caveats below). | `dev` |
 | `VAULT_KEYS_TABLE` | No | `augmenta_vault_keys` | Table holding the wrapped DEKs. | `augmenta_vault_keys` |
@@ -128,8 +128,8 @@ done
 
 **Caveats and current limitations.**
 - **Region and credentials come from the environment.** The client uses the AWS SDK default configuration (`AWS_REGION`, shared config/profile, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, SSO, task/instance role).
-  - With `DYNAMODB_ENDPOINT` empty (real AWS), a region is required and credentials are never replaced by dummy ones: a missing region fails at startup and missing credentials fail on the first call.
-  - With a custom `DYNAMODB_ENDPOINT` (DynamoDB Local, any host or IP), a missing region defaults to `us-east-1` and, if the SDK chain cannot produce usable credentials, dummy credentials are used, so DynamoDB Local keeps working with no AWS configuration.
+  - **Local endpoint** (host is `localhost`, a loopback IP such as `127.0.0.1`/`::1`, or `dynamodb`, which is what the code uses when `DYNAMODB_ENDPOINT` is unset): DynamoDB Local. A missing region defaults to `us-east-1` (a configured one is honored) and dummy static credentials are always used, so it works with no AWS configuration. This is decided from the configured host only, never from a timeout.
+  - **AWS endpoint** (`DYNAMODB_ENDPOINT` set but empty, or any other URL, including VPC/private endpoints and private IPs or hostnames): the SDK default chain is used as is and is never probed or replaced by dummy credentials, however slow or failing the lookup is. A missing region (`AWS_REGION` or profile) makes the service fail at startup; missing or failing credentials fail on the call that needs them.
 - **`dev` encryption mode is for development only.** DEKs are wrapped with a static AES-256 master key supplied through an environment variable, with no rotation or KMS-backed protection. `dev` is the only mode implemented: any other `VAULT_ENCRYPTION_MODE` value is not rejected at startup, but storing and reading mappings then fails with an `unsupported encryption mode` error.
 - Losing or changing `VAULT_MASTER_KEY_B64` makes previously stored DEKs, and therefore all stored mappings, undecryptable.
 
@@ -172,7 +172,7 @@ Optionally enable native TTL on `expiresAt` (AWS form shown in "TTL and `expires
 }
 ```
 
-**3. Configure the service.** Set `VAULT_BACKEND=dynamodb`, `VAULT_KEYS_TABLE` / `VAULT_ITEMS_TABLE` if you customized the table names, and a `VAULT_TIMEOUT_MS` (for example `2000`) so calls do not hang. For real AWS DynamoDB set `DYNAMODB_ENDPOINT=` (explicitly empty; when the variable is unset the service defaults to `http://dynamodb:8000`, the Compose DynamoDB Local), set `AWS_REGION`, and provide credentials through the default AWS chain (task/instance role, `AWS_PROFILE`, or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`).
+**3. Configure the service.** Set `VAULT_BACKEND=dynamodb`, `VAULT_KEYS_TABLE` / `VAULT_ITEMS_TABLE` if you customized the table names, and a `VAULT_TIMEOUT_MS` (for example `2000`) so calls do not hang. For real AWS DynamoDB set `DYNAMODB_ENDPOINT=` (explicitly empty; when the variable is unset the service defaults to `http://dynamodb:8000`, the Compose DynamoDB Local), set `AWS_REGION` (without a region the service fails at startup), and provide credentials through the default AWS chain (task/instance role, `AWS_PROFILE`, or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`). For a private/VPC endpoint set `DYNAMODB_ENDPOINT` to its URL; it follows the same AWS rules (region required, real credential chain, no dummy credentials). Only `localhost`, loopback IPs and the host `dynamodb` are treated as DynamoDB Local. Note that `docker-compose.yml` sets `DYNAMODB_ENDPOINT=http://dynamodb:8000` explicitly, so for AWS you must override it with an empty value there too.
 
 **Encryption mode: what exists today.**
 

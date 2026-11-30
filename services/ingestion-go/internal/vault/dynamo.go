@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -49,60 +52,80 @@ type DynamoVault struct {
 }
 
 const (
-	// defaultLocalRegion is only used with a custom endpoint (DynamoDB Local)
+	// defaultLocalEndpoint is the DynamoDB Local endpoint of the Compose stack. It
+	// is used only when DYNAMODB_ENDPOINT is not set at all.
+	defaultLocalEndpoint = "http://dynamodb:8000"
+	// defaultLocalRegion is only used with a local endpoint (DynamoDB Local)
 	// when the environment does not configure any region.
 	defaultLocalRegion = "us-east-1"
-	// localCredentialsTimeout bounds credential resolution when using a custom endpoint.
-	localCredentialsTimeout = 3 * time.Second
 )
+
+// EndpointFromEnv resolves the DynamoDB endpoint from DYNAMODB_ENDPOINT:
+//   - unset: the Compose DynamoDB Local, http://dynamodb:8000;
+//   - set but empty: "", meaning the standard AWS endpoint;
+//   - any other value: that URL.
+func EndpointFromEnv() string {
+	endpoint, set := os.LookupEnv("DYNAMODB_ENDPOINT")
+	if !set {
+		return defaultLocalEndpoint
+	}
+	return endpoint
+}
+
+// isLocalEndpoint reports whether the endpoint is DynamoDB Local: the host is
+// localhost, a loopback IP, or the Compose service name "dynamodb". This is
+// decided purely from configuration. Any other endpoint (including private
+// hostnames such as VPC endpoints) is treated as real AWS.
+func isLocalEndpoint(endpointURL string) bool {
+	u, err := url.Parse(endpointURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" || host == "dynamodb" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
 
 // loadAWSConfig resolves the AWS SDK configuration.
 //
-// With an empty endpointURL the vault targets real AWS DynamoDB: region and
-// credentials come strictly from the SDK default chain (AWS_REGION, shared
-// config/profile, env credentials, SSO, task/instance role). A missing region
-// is an error, and credential problems surface on the first call (fail closed).
+// For every endpoint except a local one (empty = standard AWS endpoint, or any
+// custom/VPC endpoint) region and credentials come strictly from the SDK default
+// chain (AWS_REGION, shared config/profile, env credentials, SSO, task/instance
+// role). The credentials provider is never probed nor replaced: a slow or failing
+// lookup surfaces on the call that needs it (fail closed). A missing region is an
+// error.
 //
-// With a custom endpointURL (DynamoDB Local or any other non-default endpoint)
-// the SDK chain is still honored, but the setup stays usable without any AWS
-// configuration: a missing region defaults to us-east-1 and, if the chain cannot
-// produce usable credentials, dummy credentials are used (DynamoDB Local does
-// not validate them).
+// For a local endpoint (see isLocalEndpoint) the vault stays usable without any
+// AWS configuration: a missing region defaults to us-east-1 and dummy static
+// credentials are used, since DynamoDB Local does not validate them.
 func loadAWSConfig(ctx context.Context, endpointURL string) (aws.Config, error) {
 	cfg, err := config.LoadDefaultConfig(ctx)
-	if endpointURL == "" {
+	if endpointURL != "" && isLocalEndpoint(endpointURL) {
 		if err != nil {
-			return aws.Config{}, fmt.Errorf("unable to load SDK config: %w", err)
+			// Broken shared config (e.g. AWS_PROFILE naming a missing profile):
+			// DynamoDB Local does not need it, so use a minimal local config.
+			cfg = aws.Config{Region: os.Getenv("AWS_REGION")}
 		}
 		if cfg.Region == "" {
-			return aws.Config{}, fmt.Errorf("AWS region is not set: configure AWS_REGION (or a region in the AWS profile) when DYNAMODB_ENDPOINT is empty")
+			cfg.Region = defaultLocalRegion
 		}
+		cfg.Credentials = credentials.NewStaticCredentialsProvider("dummy", "dummy", "")
 		return cfg, nil
 	}
 
 	if err != nil {
-		// Broken shared config (e.g. AWS_PROFILE naming a missing profile):
-		// a custom endpoint does not need it, so use a minimal local config.
-		cfg = aws.Config{Region: os.Getenv("AWS_REGION")}
+		return aws.Config{}, fmt.Errorf("unable to load SDK config: %w", err)
 	}
 	if cfg.Region == "" {
-		cfg.Region = defaultLocalRegion
-	}
-
-	usable := false
-	if cfg.Credentials != nil {
-		rctx, cancel := context.WithTimeout(ctx, localCredentialsTimeout)
-		creds, rerr := cfg.Credentials.Retrieve(rctx)
-		cancel()
-		usable = rerr == nil && creds.HasKeys()
-	}
-	if !usable {
-		cfg.Credentials = credentials.NewStaticCredentialsProvider("dummy", "dummy", "")
+		return aws.Config{}, fmt.Errorf("AWS region is not set: configure AWS_REGION (or a region in the AWS profile) unless DYNAMODB_ENDPOINT is local (localhost, a loopback IP or http://dynamodb:8000)")
 	}
 	return cfg, nil
 }
 
-func initClient(ctx context.Context, endpointURL string) (*dynamodb.Client, error) {
+func initClient(ctx context.Context, endpointURL string, optFns ...func(*dynamodb.Options)) (*dynamodb.Client, error) {
 	cfg, err := loadAWSConfig(ctx, endpointURL)
 	if err != nil {
 		return nil, err
@@ -111,6 +134,10 @@ func initClient(ctx context.Context, endpointURL string) (*dynamodb.Client, erro
 	return dynamodb.NewFromConfig(cfg, func(o *dynamodb.Options) {
 		if endpointURL != "" {
 			o.BaseEndpoint = aws.String(endpointURL)
+		}
+	}, func(o *dynamodb.Options) {
+		for _, fn := range optFns {
+			fn(o)
 		}
 	}), nil
 }

@@ -34,7 +34,7 @@ func writeFile(t *testing.T, path, content string) {
 
 func TestLoadAWSConfig_LocalEndpointWithoutAWSConfig(t *testing.T) {
 	cleanAWSEnv(t)
-	for _, ep := range []string{"http://dynamodb:8000", "http://192.168.1.20:8000", "http://ddb.internal.example.com:8000"} {
+	for _, ep := range []string{"http://dynamodb:8000", "http://localhost:8000", "http://127.0.0.1:8000", "http://[::1]:8000"} {
 		cfg, err := loadAWSConfig(context.Background(), ep)
 		if err != nil {
 			t.Fatalf("%s: unexpected error: %v", ep, err)
@@ -49,7 +49,7 @@ func TestLoadAWSConfig_LocalEndpointWithoutAWSConfig(t *testing.T) {
 	}
 }
 
-func TestLoadAWSConfig_LocalEndpointHonorsEnvRegionAndCredentials(t *testing.T) {
+func TestLoadAWSConfig_LocalEndpointHonorsEnvRegionButUsesDummyCredentials(t *testing.T) {
 	cleanAWSEnv(t)
 	t.Setenv("AWS_REGION", "eu-west-1")
 	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
@@ -63,12 +63,12 @@ func TestLoadAWSConfig_LocalEndpointHonorsEnvRegionAndCredentials(t *testing.T) 
 		t.Errorf("region = %q, want eu-west-1", cfg.Region)
 	}
 	creds, err := cfg.Credentials.Retrieve(context.Background())
-	if err != nil || creds.AccessKeyID != "AKIAEXAMPLE" {
-		t.Errorf("want env credentials, got %+v (err %v)", creds, err)
+	if err != nil || creds.AccessKeyID != "dummy" {
+		t.Errorf("want dummy credentials for the local endpoint, got %+v (err %v)", creds, err)
 	}
 }
 
-func TestLoadAWSConfig_LocalEndpointUsesSharedDefaultProfile(t *testing.T) {
+func TestLoadAWSConfig_PrivateEndpointUsesSharedDefaultProfile(t *testing.T) {
 	dir := cleanAWSEnv(t)
 	writeFile(t, filepath.Join(dir, "credentials"), "[default]\naws_access_key_id = AKIAPROFILE\naws_secret_access_key = s\n")
 	writeFile(t, filepath.Join(dir, "config"), "[default]\nregion = ap-south-1\n")

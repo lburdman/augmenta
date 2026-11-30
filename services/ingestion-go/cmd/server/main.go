@@ -66,10 +66,7 @@ func main() {
 
 	// Vault Initialization
 	// Unset defaults to the Compose DynamoDB Local; set to an empty value means real AWS DynamoDB.
-	dynamoEndpoint, endpointSet := os.LookupEnv("DYNAMODB_ENDPOINT")
-	if !endpointSet {
-		dynamoEndpoint = "http://dynamodb:8000"
-	}
+	dynamoEndpoint := vault.EndpointFromEnv()
 	vaultTableName := os.Getenv("VAULT_TABLE")
 	if vaultTableName == "" {
 		vaultTableName = "augmenta_vault"
