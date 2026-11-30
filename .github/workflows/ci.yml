@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ingestion-go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: services/ingestion-go
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: services/ingestion-go/go.mod
+          cache-dependency-path: services/ingestion-go/go.sum
+      - run: go build -o /dev/null ./cmd/server
+      # vet also compiles tests/integration_test.go, so it cannot rot unnoticed.
+      - run: go vet ./...
+      # ./tests/... is deliberately left out: integration_test.go is an end-to-end
+      # suite that needs the whole docker compose stack (ingestion, privacy-service,
+      # llm-gateway and DynamoDB Local) reachable by container hostname.
+      # Run it locally with `make run && make test-integration`.
+      - run: go test ./internal/... ./cmd/...
+
+  llm-gateway-go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: services/llm-gateway-go
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: services/llm-gateway-go/go.mod
+          cache: false # no dependencies, no go.sum
+      - run: go build -o /dev/null .
+      - run: go vet ./...
+      - run: go test ./...
+
+  privacy-service-py:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: services/privacy-service-py
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: services/privacy-service-py/requirements.txt
+      # Same setup as the Dockerfile: Python 3.11, requirements.txt and the pinned
+      # en_core_web_lg 3.7.1 spaCy model (about 400 MB, cached by uv) that Presidio
+      # loads at import time. Tests run in-process; no network calls at test time.
+      - run: >-
+          uv run --no-project --python 3.11
+          --with-requirements requirements.txt
+          --with "en_core_web_lg @ https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.7.1/en_core_web_lg-3.7.1-py3-none-any.whl"
+          pytest tests/
+        env:
+          PYTHONPATH: .
+
+  demo-ui-react:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: services/demo-ui-react
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: services/demo-ui-react/package-lock.json
+      - run: npm ci
+      # `npm run lint` is not run yet: the code has one pre-existing eslint error
+      # (unused `reqStart` in src/App.jsx). Add it here once that is fixed.
+      - run: npm run build
