@@ -65,10 +65,8 @@ func main() {
 	client := privacy.NewClient(privacyURL, llmGatewayURL, time.Duration(privacyTimeout)*time.Millisecond, time.Duration(llmTimeout)*time.Millisecond)
 
 	// Vault Initialization
-	dynamoEndpoint := os.Getenv("DYNAMODB_ENDPOINT")
-	if dynamoEndpoint == "" {
-		dynamoEndpoint = "http://dynamodb:8000"
-	}
+	// Unset defaults to the Compose DynamoDB Local; set to an empty value means real AWS DynamoDB.
+	dynamoEndpoint := vault.EndpointFromEnv()
 	vaultTableName := os.Getenv("VAULT_TABLE")
 	if vaultTableName == "" {
 		vaultTableName = "augmenta_vault"
