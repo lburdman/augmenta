@@ -48,26 +48,66 @@ type DynamoVault struct {
 	encMode    string
 }
 
-func initClient(endpointURL string) *dynamodb.Client {
-	// For Local DynamoDB we use dummy credentials and a custom endpoint
-	cfg, err := config.LoadDefaultConfig(context.TODO(),
-		config.WithRegion("us-east-1"),
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("dummy", "dummy", "")),
-	)
+const (
+	localFallbackRegion = "us-east-1"
+	credentialProbeWait = 2 * time.Second
+)
+
+// loadAWSConfig builds the AWS SDK config for the vault client.
+//
+// Against real AWS (endpointURL == "") the region and credentials come only from
+// the SDK default chain (AWS_REGION, env keys, shared profile, instance/task role)
+// and a missing region is an error.
+//
+// With a custom endpoint (DynamoDB Local) the environment is still honored, but a
+// missing region falls back to us-east-1 and, if no credentials can be resolved,
+// static dummy credentials are used so it works with no AWS_* variables set.
+func loadAWSConfig(ctx context.Context, endpointURL string) (aws.Config, error) {
+	cfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
-		log.Fatalf("unable to load SDK config, %v", err)
+		return aws.Config{}, fmt.Errorf("unable to load AWS SDK config: %w", err)
+	}
+
+	if endpointURL == "" {
+		if cfg.Region == "" {
+			return aws.Config{}, fmt.Errorf("AWS region is not configured: set AWS_REGION (or AWS_DEFAULT_REGION)")
+		}
+		return cfg, nil
+	}
+
+	if cfg.Region == "" {
+		cfg.Region = localFallbackRegion
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, credentialProbeWait)
+	defer cancel()
+	if cfg.Credentials == nil {
+		cfg.Credentials = credentials.NewStaticCredentialsProvider("dummy", "dummy", "")
+	} else if _, err := cfg.Credentials.Retrieve(probeCtx); err != nil {
+		cfg.Credentials = credentials.NewStaticCredentialsProvider("dummy", "dummy", "")
+	}
+	return cfg, nil
+}
+
+func initClient(ctx context.Context, endpointURL string) (*dynamodb.Client, error) {
+	cfg, err := loadAWSConfig(ctx, endpointURL)
+	if err != nil {
+		return nil, err
 	}
 
 	return dynamodb.NewFromConfig(cfg, func(o *dynamodb.Options) {
 		if endpointURL != "" {
 			o.BaseEndpoint = aws.String(endpointURL)
 		}
-	})
+	}), nil
 }
 
 // NewDynamoVault initializes the DynamoDB client and ensures the dual tables exist.
 func NewDynamoVault(ctx context.Context, endpointURL, keysTable, itemsTable string, timeout time.Duration, masterKey []byte, encMode string) (*DynamoVault, error) {
-	client := initClient(endpointURL)
+	client, err := initClient(ctx, endpointURL)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize DynamoDB client: %w", err)
+	}
 	v := &DynamoVault{
 		client:     client,
 		keysTable:  keysTable,

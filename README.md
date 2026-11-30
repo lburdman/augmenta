@@ -127,18 +127,17 @@ done
 ```
 
 **Caveats and current limitations.**
-- **Region and credentials are hardcoded.** `initClient` in `internal/vault/dynamo.go` always uses region `us-east-1` and static dummy credentials (`dummy`/`dummy`), regardless of `AWS_REGION`, `AWS_ACCESS_KEY_ID` or an instance/task role. This works for DynamoDB Local only. Using the vault against real AWS DynamoDB requires a code change, which is not covered here.
+- **Region and credentials.** The DynamoDB client uses the standard AWS SDK resolution: region from `AWS_REGION` / `AWS_DEFAULT_REGION` (or the shared config) and credentials from the default chain (env keys, shared profile, instance/task role). Against real AWS (`DYNAMODB_ENDPOINT` empty) a missing region is a startup error. When `DYNAMODB_ENDPOINT` is set (for example DynamoDB Local in Compose), the environment is still honored, but the region falls back to `us-east-1` and credentials fall back to static dummy ones if none can be resolved, so no `AWS_*` variables are needed locally.
 - **`dev` encryption mode is for development only.** DEKs are wrapped with a static AES-256 master key supplied through an environment variable, with no rotation or KMS-backed protection. `dev` is the only mode implemented: any other `VAULT_ENCRYPTION_MODE` value is not rejected at startup, but storing and reading mappings then fails with an `unsupported encryption mode` error.
 - Losing or changing `VAULT_MASTER_KEY_B64` makes previously stored DEKs, and therefore all stored mappings, undecryptable.
 
 ### Production setup
 
-> **The current version of the service only works against DynamoDB Local.** The client always signs requests with dummy credentials and region `us-east-1`, and the only implemented encryption mode (`dev`) is not suitable for production (see the caveats above). The service therefore **cannot** use a real AWS DynamoDB account today, even with pre-provisioned tables and a correct IAM role: its first `DescribeTable` call would be rejected. This section describes how to provision the AWS side so it is ready once those two gaps are closed.
+> **The only implemented encryption mode (`dev`) is not suitable for production** (see the caveats above). The DynamoDB client itself honors `AWS_REGION` and the default AWS credential chain, but until a production-grade encryption mode exists the vault should not be used with real data on AWS. This section describes how to provision the AWS side so it is ready once that gap is closed.
 
 Using the vault in production requires, in addition to the steps below:
 
-1. A code change so the DynamoDB client honors the environment's region and the default AWS credential chain (env vars, instance/task role) instead of the hardcoded values.
-2. A production-grade encryption mode (for example, KMS-backed wrapping of DEKs) selectable through `VAULT_ENCRYPTION_MODE`. None exists yet.
+1. A production-grade encryption mode (for example, KMS-backed wrapping of DEKs) selectable through `VAULT_ENCRYPTION_MODE`. None exists yet.
 
 **1. Create the tables** (without `--endpoint-url`, in your target region), using the same command and schema as in "Table creation" above, adjusted for AWS:
 
@@ -173,7 +172,7 @@ Optionally enable native TTL on `expiresAt` (AWS form shown in "TTL and `expires
 }
 ```
 
-**3. Configure the service.** Set `VAULT_BACKEND=dynamodb`, `VAULT_KEYS_TABLE` / `VAULT_ITEMS_TABLE` if you customized the table names, and a `VAULT_TIMEOUT_MS` (for example `2000`) so calls do not hang. `DYNAMODB_ENDPOINT` must point at a real endpoint or be overridden deliberately: when unset, the code defaults it to `http://dynamodb:8000` (the Compose DynamoDB Local), and there is no way to leave it empty through the environment, so even this step needs the code change from item 1 above.
+**3. Configure the service.** Set `VAULT_BACKEND=dynamodb`, `VAULT_KEYS_TABLE` / `VAULT_ITEMS_TABLE` if you customized the table names, and a `VAULT_TIMEOUT_MS` (for example `2000`) so calls do not hang. `DYNAMODB_ENDPOINT` must point at a real endpoint or be overridden deliberately: when unset, the code defaults it to `http://dynamodb:8000` (the Compose DynamoDB Local), and there is no way to leave it empty through the environment, so as the code stands the service always uses a custom endpoint. Also set `AWS_REGION` and provide credentials through the default chain (for example an instance or task role).
 
 **Encryption mode: what exists today.**
 
