@@ -43,6 +43,79 @@ export VAULT_MASTER_KEY_B64=$(./scripts/gen_dev_master_key.sh)
 make run
 ```
 
+### Vault DynamoDB Configuration
+
+The ingestion service (`services/ingestion-go`) reads the following environment variables at startup (`cmd/server/main.go`). The Compose file sets the values shown in the last column.
+
+| Variable | Required | Default (in code) | Description | Value in `docker-compose.yml` |
+|----------|----------|-------------------|-------------|-------------------------------|
+| `VAULT_BACKEND` | Yes, to enable the vault | unset (no vault is initialized) | Must be exactly `dynamodb` to initialize the DynamoDB vault. | `dynamodb` |
+| `DYNAMODB_ENDPOINT` | No | `http://dynamodb:8000` | DynamoDB endpoint URL. | `http://dynamodb:8000` |
+| `VAULT_MASTER_KEY_B64` | Yes (when `VAULT_BACKEND=dynamodb`) | none | Base64 (standard encoding) of exactly 32 bytes. The service exits at startup if it is missing, not valid base64, or not 32 bytes. | `${VAULT_MASTER_KEY_B64}` (from your shell) |
+| `VAULT_ENCRYPTION_MODE` | No | `dev` | Only `dev` is implemented (see caveats below). | `dev` |
+| `VAULT_KEYS_TABLE` | No | `augmenta_vault_keys` | Table holding the wrapped DEKs. | `augmenta_vault_keys` |
+| `VAULT_ITEMS_TABLE` | No | `augmenta_vault_items` | Table holding the encrypted token mappings. | `augmenta_vault_items` |
+| `VAULT_TIMEOUT_MS` | No | `0` (no timeout) | Per-call timeout in milliseconds for `PutMappings` and `GetOriginal`. A non-numeric value is silently ignored (default kept). | `2000` |
+| `VAULT_TABLE` | No | `augmenta_vault` | Read by `main.go` but **not used** by the DynamoDB vault, which only uses the two tables above. | `augmenta_vault` |
+
+Generate a development master key with `./scripts/gen_dev_master_key.sh`. Never commit a real key.
+
+**Table schema.** Both tables use the same key schema: partition key `pk` (string), sort key `sk` (string), and `PAY_PER_REQUEST` billing. For a given `(tenantId, requestId)`, `pk` is `TENANT#<tenantId>#REQ#<requestId>`.
+
+Keys table (`VAULT_KEYS_TABLE`), one item per request with `sk = KEY#DEK`:
+
+| Attribute | Type | Description |
+|-----------|------|-------------|
+| `pk`, `sk` | String | Key schema, as above. |
+| `wrapped_dek_b64` | Binary | The per-request DEK, wrapped with the master key (nonce prepended). |
+| `wrap_alg` | String | Wrapping algorithm; currently always `DEV_AESGCM`. |
+| `createdAt` | Number | Unix timestamp (seconds) of the write. |
+| `expiresAt` | Number | Unix timestamp (seconds) after which the item is treated as expired. |
+
+Items table (`VAULT_ITEMS_TABLE`), one item per token with `sk = TOKEN#<token>`:
+
+| Attribute | Type | Description |
+|-----------|------|-------------|
+| `pk`, `sk` | String | Key schema, as above. |
+| `entityType` | String | Entity type of the tokenized value (bound into the AES-GCM AAD). |
+| `ciphertext_b64` | Binary | AES-GCM ciphertext of the original value, encrypted with the request's DEK. |
+| `nonce_b64` | Binary | AES-GCM nonce. |
+| `createdAt` | Number | Unix timestamp (seconds) of the write. |
+| `expiresAt` | Number | Unix timestamp (seconds) after which the item is treated as expired. |
+
+Despite the `_b64` suffix in the attribute names, values are stored as DynamoDB Binary attributes (the AWS SDK marshals `[]byte` that way), not as base64 strings.
+
+**Table creation.** On startup, for each of the two tables the service calls `DescribeTable`. If that call fails for any reason, it calls `CreateTable` with the schema above and waits up to 20 seconds for the table to become active. If creation fails, the service exits. If the service should not have `CreateTable` permission, create the tables beforehand; a successful `DescribeTable` skips creation. Example against the local DynamoDB from Compose (host port 8001):
+
+```bash
+for t in augmenta_vault_keys augmenta_vault_items; do
+  aws dynamodb create-table \
+    --table-name "$t" \
+    --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S \
+    --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE \
+    --billing-mode PAY_PER_REQUEST \
+    --endpoint-url http://localhost:8001 \
+    --region us-east-1
+done
+```
+
+Use your own table names if you override `VAULT_KEYS_TABLE` / `VAULT_ITEMS_TABLE`. Note that the service still needs `DescribeTable`, `PutItem`/`BatchWriteItem` and `GetItem` access.
+
+**TTL and `expiresAt`.** When mappings are stored, `expiresAt = now + ttlSeconds` (Unix seconds), where `ttlSeconds` is the TTL passed in by the calling request flow. The same `expiresAt` is written to the key item and to every token item. Expiry is enforced **on read, in application code**: `GetOriginal` returns a `token expired` error when the current time is greater than `expiresAt` of the key item or of the token item. The code does **not** enable DynamoDB native TTL, so expired items are never deleted automatically and remain in the tables (still encrypted) until removed by other means. Optionally, you can enable native TTL on both tables so DynamoDB purges expired items (this is not done by the service):
+
+```bash
+aws dynamodb update-time-to-live \
+  --table-name augmenta_vault_keys \
+  --time-to-live-specification "Enabled=true,AttributeName=expiresAt" \
+  --endpoint-url http://localhost:8001 --region us-east-1
+# repeat for augmenta_vault_items
+```
+
+**Caveats and current limitations.**
+- **Region and credentials are hardcoded.** `initClient` in `internal/vault/dynamo.go` always uses region `us-east-1` and static dummy credentials (`dummy`/`dummy`), regardless of `AWS_REGION`, `AWS_ACCESS_KEY_ID` or an instance/task role. This works for DynamoDB Local only. Using the vault against real AWS DynamoDB requires a code change, which is not covered here.
+- **`dev` encryption mode is for development only.** DEKs are wrapped with a static AES-256 master key supplied through an environment variable, with no rotation or KMS-backed protection. `dev` is the only mode implemented: any other `VAULT_ENCRYPTION_MODE` value is not rejected at startup, but storing and reading mappings then fails with an `unsupported encryption mode` error.
+- Losing or changing `VAULT_MASTER_KEY_B64` makes previously stored DEKs, and therefore all stored mappings, undecryptable.
+
 ### Try the Augmenta Tokenization Demo UI
 1. Navigate to Web Gateway: [http://localhost:3000](http://localhost:3000)
 2. Submit a phrase with dummy PII like: `My email is test@company.com and my phone is +1-800-555-0199` to watch the pipeline tokenize, invoke the gateway echo, and successfully rehydrate downstream!
