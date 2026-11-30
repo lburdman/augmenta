@@ -103,12 +103,27 @@ Use your own table names if you override `VAULT_KEYS_TABLE` / `VAULT_ITEMS_TABLE
 
 **TTL and `expiresAt`.** When mappings are stored, `expiresAt = now + ttlSeconds` (Unix seconds), where `ttlSeconds` is the TTL passed in by the calling request flow. The same `expiresAt` is written to the key item and to every token item. Expiry is enforced **on read, in application code**: `GetOriginal` returns a `token expired` error when the current time is greater than `expiresAt` of the key item or of the token item. The code does **not** enable DynamoDB native TTL, so expired items are never deleted automatically and remain in the tables (still encrypted) until removed by other means. Optionally, you can enable native TTL on both tables so DynamoDB purges expired items (this is not done by the service):
 
+Local DynamoDB (Compose, host port 8001):
+
 ```bash
-aws dynamodb update-time-to-live \
-  --table-name augmenta_vault_keys \
-  --time-to-live-specification "Enabled=true,AttributeName=expiresAt" \
-  --endpoint-url http://localhost:8001 --region us-east-1
-# repeat for augmenta_vault_items
+for t in augmenta_vault_keys augmenta_vault_items; do
+  aws dynamodb update-time-to-live \
+    --table-name "$t" \
+    --time-to-live-specification "Enabled=true,AttributeName=expiresAt" \
+    --endpoint-url http://localhost:8001 --region us-east-1
+done
+```
+
+AWS (no `--endpoint-url`; set `AWS_REGION` to your target region first):
+
+```bash
+AWS_REGION=us-east-1   # set to your target region
+for t in augmenta_vault_keys augmenta_vault_items; do
+  aws dynamodb update-time-to-live \
+    --table-name "$t" \
+    --time-to-live-specification "Enabled=true,AttributeName=expiresAt" \
+    --region "$AWS_REGION"
+done
 ```
 
 **Caveats and current limitations.**
@@ -128,18 +143,19 @@ Using the vault in production requires, in addition to the steps below:
 **1. Create the tables** (without `--endpoint-url`, in your target region), using the same command and schema as in "Table creation" above, adjusted for AWS:
 
 ```bash
+AWS_REGION=us-east-1   # set to your target region
 for t in augmenta_vault_keys augmenta_vault_items; do
   aws dynamodb create-table \
     --table-name "$t" \
     --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S \
     --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE \
     --billing-mode PAY_PER_REQUEST \
-    --region <your-region>
-  aws dynamodb wait table-exists --table-name "$t" --region <your-region>
+    --region "$AWS_REGION"
+  aws dynamodb wait table-exists --table-name "$t" --region "$AWS_REGION"
 done
 ```
 
-Optionally enable native TTL on `expiresAt` as shown above, and consider point-in-time recovery and encryption at rest with a customer-managed key.
+Optionally enable native TTL on `expiresAt` (AWS form shown in "TTL and `expiresAt`" above), and consider point-in-time recovery and encryption at rest with a customer-managed key.
 
 **2. Grant least-privilege IAM access.** The service calls only `DescribeTable` (startup), `BatchWriteItem` (`PutMappings`) and `GetItem` (`GetOriginal`). Note that `dynamodb:BatchWriteItem` and `dynamodb:PutItem` are separate IAM actions: a policy granting only `PutItem` does **not** allow the `BatchWriteItem` call. Do not grant `CreateTable` when the tables are pre-provisioned.
 
@@ -157,7 +173,16 @@ Optionally enable native TTL on `expiresAt` as shown above, and consider point-i
 }
 ```
 
-**3. Configure the service.** Set `VAULT_BACKEND=dynamodb`, the table names if customized, and a `VAULT_TIMEOUT_MS` (for example `2000`) so calls do not hang. Do not set `DYNAMODB_ENDPOINT` to a DynamoDB Local address. Provide `VAULT_MASTER_KEY_B64` from a secrets manager, never from the repository, and back it up: losing it makes all stored mappings unrecoverable.
+**3. Configure the service.** Set `VAULT_BACKEND=dynamodb`, `VAULT_KEYS_TABLE` / `VAULT_ITEMS_TABLE` if you customized the table names, and a `VAULT_TIMEOUT_MS` (for example `2000`) so calls do not hang. `DYNAMODB_ENDPOINT` must point at a real endpoint or be overridden deliberately: when unset, the code defaults it to `http://dynamodb:8000` (the Compose DynamoDB Local), and there is no way to leave it empty through the environment, so even this step needs the code change from item 1 above.
+
+**Encryption mode: what exists today.**
+
+| Mode | Selected by | Status |
+|------|-------------|--------|
+| `dev` | `VAULT_ENCRYPTION_MODE=dev` (or unset, which defaults to `dev`) | Implemented. DEKs are wrapped with the static AES-256 key in `VAULT_MASTER_KEY_B64` (`wrap_alg` = `DEV_AESGCM`). Development only. |
+| Production / KMS | `VAULT_ENCRYPTION_MODE=<something else>` | **Not implemented.** The service does not fail at startup, but every store or read of mappings fails with `unsupported encryption mode`. |
+
+`VAULT_MASTER_KEY_B64` is the **static development key**, not a production key-management setup, and the service still requires it at startup whatever the mode. There is no KMS integration, key rotation or key ID in the code. Until a production mode exists, a deployment against real data is not supported; do not treat generating or storing this key in a secrets manager as making the vault production-ready. If you use `dev` mode in a controlled non-production environment, keep the key out of the repository and back it up: losing or changing it makes all stored mappings unrecoverable.
 
 ### Try the Augmenta Tokenization Demo UI
 1. Navigate to Web Gateway: [http://localhost:3000](http://localhost:3000)
