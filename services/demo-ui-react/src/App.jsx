@@ -42,7 +42,6 @@ function App() {
 
     try {
       // 1. Send data to ingestion webhook
-      const reqStart = Date.now();
       const res = await fetch(INGEST_URL, {
         method: 'POST',
         headers: {
