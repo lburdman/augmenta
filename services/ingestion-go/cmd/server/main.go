@@ -35,6 +35,10 @@ func main() {
 		log.Fatalf("failed to parse yaml configuration: %v", err)
 	}
 
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("invalid flows configuration in %s: %v", env.FlowsConfigPath, err)
+	}
+
 	log.Printf("Loaded %d flows from config", len(cfg.Flows))
 
 	client := privacy.NewClient(env.PrivacyURL, env.LLMGatewayURL, env.PrivacyTimeout, env.LLMTimeout)
