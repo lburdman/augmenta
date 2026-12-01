@@ -80,15 +80,22 @@ async def anonymize(req: AnonymizeRequest, request: Request):
     mappings = []
     mappings_dtos = []
     seq_counter = {}
-    
-    # Build list of mappings for replacement
+    # Per-request only: (entity_type, original) -> token, so repeated values reuse their token
+    token_by_value = {}
+
+    # Build list of mappings for replacement (one per occurrence) and the
+    # deduplicated response list (one per distinct (entity_type, original) pair)
     for res in filtered_results:
-        seq = seq_counter.get(res.entity_type, 0) + 1
-        seq_counter[res.entity_type] = seq
-        
-        token = f"[[AUG:{res.entity_type}:{seq}]]"
         original = req.text[res.start:res.end]
-        
+        key = (res.entity_type, original)
+        token = token_by_value.get(key)
+        if token is None:
+            seq = seq_counter.get(res.entity_type, 0) + 1
+            seq_counter[res.entity_type] = seq
+            token = f"[[AUG:{res.entity_type}:{seq}]]"
+            token_by_value[key] = token
+            mappings_dtos.append(EntityMappingDto(token=token, entity_type=res.entity_type, original=original))
+
         mappings.append({
             "token": token,
             "entity_type": res.entity_type,
@@ -96,7 +103,6 @@ async def anonymize(req: AnonymizeRequest, request: Request):
             "start": res.start,
             "end": res.end
         })
-        mappings_dtos.append(EntityMappingDto(token=token, entity_type=res.entity_type, original=original))
     
     # 3. Anonymize/Tokenize backwards to safely apply replacements
     anonymized_text = req.text
