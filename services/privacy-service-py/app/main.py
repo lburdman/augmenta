@@ -1,8 +1,9 @@
 import logging
+import re
 import time
 from typing import Dict, Any, List
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 from presidio_analyzer import AnalyzerEngine
 from presidio_anonymizer import AnonymizerEngine
@@ -54,6 +55,39 @@ class AnonymizeResponse(BaseModel):
     analyzer_results: List[AnalyzerResultDto]
     stats: StatsDto
 
+SUPPORTED_OPERATOR_TYPE = "token"
+_SAFE_LABEL_RE = re.compile(r"[A-Za-z_]{1,32}")
+
+
+def _safe_label(value: str, text: str):
+    """Return value only if it is a short identifier that cannot echo the input text."""
+    if _SAFE_LABEL_RE.fullmatch(value) and value.lower() not in text.lower():
+        return value
+    return None
+
+
+def _validate_operators(req: AnonymizeRequest) -> None:
+    """Reject operators this service does not implement (only 'token' is supported).
+
+    The error never contains the input text: operator names are client controlled,
+    so they are echoed only when they are short identifiers absent from the text.
+    """
+    for key, op in req.operators.items():
+        if op.type == SUPPORTED_OPERATOR_TYPE:
+            continue
+        type_label = _safe_label(op.type, req.text)
+        key_label = _safe_label(key, req.text)
+        detail = (
+            f"Unsupported operator type '{type_label}'"
+            if type_label
+            else "Unsupported operator type"
+        )
+        if key_label:
+            detail += f" for '{key_label}'"
+        detail += f"; only '{SUPPORTED_OPERATOR_TYPE}' is supported"
+        raise HTTPException(status_code=422, detail=detail)
+
+
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
@@ -61,6 +95,8 @@ def health_check():
 @app.post("/anonymize", response_model=AnonymizeResponse)
 async def anonymize(req: AnonymizeRequest, request: Request):
     start_time = time.time()
+
+    _validate_operators(req)
     
     # 1. Analyze text for PII
     analyzer_results = analyzer.analyze(text=req.text, language="en")

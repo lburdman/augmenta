@@ -14,7 +14,7 @@ def test_anonymize_email_and_phone():
         "tenantId": "test-tenant-1",
         "text": "Hello, my email is jane.doe@example.com and my phone is +1-202-555-0101.",
         "operators": {
-            "DEFAULT": { "type": "replace", "new_value": "<REDACTED>" }
+            "DEFAULT": { "type": "token" }
         }
     }
     
