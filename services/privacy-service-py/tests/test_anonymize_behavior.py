@@ -57,6 +57,40 @@ def test_two_emails_get_sequential_tokens_in_order_of_appearance():
     )
 
 
+def test_repeated_email_reuses_token_and_has_single_mapping():
+    text = f"Write to {EMAIL_1} today, and again to {EMAIL_1} tomorrow."
+    data = _anonymize(text)
+
+    emails = _email_mappings(data)
+    assert [m["token"] for m in emails] == ["[[AUG:EMAIL_ADDRESS:1]]"]
+    assert [m["original"] for m in emails] == [EMAIL_1]
+    assert data["anonymized_text"].count("[[AUG:EMAIL_ADDRESS:1]]") == 2
+    assert EMAIL_1 not in data["anonymized_text"]
+    assert data["stats"]["entities_by_type"]["EMAIL_ADDRESS"] == 2
+
+
+def test_distinct_emails_with_repeat_keep_first_appearance_numbering():
+    text = f"Write to {EMAIL_1} or {EMAIL_2}, and again to {EMAIL_1}."
+    data = _anonymize(text)
+
+    emails = _email_mappings(data)
+    assert [m["token"] for m in emails] == [
+        "[[AUG:EMAIL_ADDRESS:1]]",
+        "[[AUG:EMAIL_ADDRESS:2]]",
+    ]
+    assert [m["original"] for m in emails] == [EMAIL_1, EMAIL_2]
+    assert TOKEN_RE.findall(data["anonymized_text"]) == [
+        "[[AUG:EMAIL_ADDRESS:1]]",
+        "[[AUG:EMAIL_ADDRESS:2]]",
+        "[[AUG:EMAIL_ADDRESS:1]]",
+    ]
+
+    restored = data["anonymized_text"]
+    for mapping in data["mappings"]:
+        restored = restored.replace(mapping["token"], mapping["original"])
+    assert restored == text
+
+
 def test_mapping_originals_match_source_spans_in_order():
     data = _anonymize(TWO_EMAILS_TEXT)
 
