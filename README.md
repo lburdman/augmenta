@@ -52,11 +52,10 @@ The ingestion service (`services/ingestion-go`) reads the following environment 
 | `VAULT_BACKEND` | Yes, to enable the vault | unset (no vault is initialized) | Must be exactly `dynamodb` to initialize the DynamoDB vault. | `dynamodb` |
 | `DYNAMODB_ENDPOINT` | No | `http://dynamodb:8000` (only when the variable is **unset**) | DynamoDB endpoint URL. **Unset** = Compose DynamoDB Local. **Set but empty** (`DYNAMODB_ENDPOINT=`) = standard AWS endpoint. Any other value = that URL (see the endpoint rules in the caveats below). | `http://dynamodb:8000` (set explicitly) |
 | `VAULT_MASTER_KEY_B64` | Yes (when `VAULT_BACKEND=dynamodb`) | none | Base64 (standard encoding) of exactly 32 bytes. The service exits at startup if it is missing, not valid base64, or not 32 bytes. | `${VAULT_MASTER_KEY_B64}` (from your shell) |
-| `VAULT_ENCRYPTION_MODE` | No | `dev` | Only `dev` is implemented (see caveats below). | `dev` |
+| `VAULT_ENCRYPTION_MODE` | No | `dev` | Only `dev` is implemented; any other value makes the service exit at startup (see caveats below). | `dev` |
 | `VAULT_KEYS_TABLE` | No | `augmenta_vault_keys` | Table holding the wrapped DEKs. | `augmenta_vault_keys` |
 | `VAULT_ITEMS_TABLE` | No | `augmenta_vault_items` | Table holding the encrypted token mappings. | `augmenta_vault_items` |
-| `VAULT_TIMEOUT_MS` | No | `0` (no timeout) | Per-call timeout in milliseconds for `PutMappings` and `GetOriginal`. A non-numeric value is silently ignored (default kept). | `2000` |
-| `VAULT_TABLE` | No | `augmenta_vault` | Read by `main.go` but **not used** by the DynamoDB vault, which only uses the two tables above. | `augmenta_vault` |
+| `VAULT_TIMEOUT_MS` | No | `0` (no timeout) | Per-call timeout in milliseconds for `PutMappings` and `GetOriginal`. A non-numeric, negative or out-of-range value makes the service exit at startup (the same applies to `PRIVACY_TIMEOUT_MS` and `LLM_TIMEOUT_MS`). | `2000` |
 
 Generate a development master key with `./scripts/gen_dev_master_key.sh`. Never commit a real key.
 
@@ -130,7 +129,7 @@ done
 - **Region and credentials come from the environment.** The client uses the AWS SDK default configuration (`AWS_REGION`, shared config/profile, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, SSO, task/instance role).
   - **Local endpoint** (only a plain `http://` URL whose host is `localhost` or a loopback IP such as `127.0.0.1`/`::1` on any port, or exactly `http://dynamodb:8000`, the Compose service the code uses when `DYNAMODB_ENDPOINT` is unset): DynamoDB Local. A missing region defaults to `us-east-1` (a configured one is honored) and dummy static credentials are always used, so it works with no AWS configuration. This is decided from the configured scheme, host and port only, never from a timeout.
   - **AWS endpoint** (`DYNAMODB_ENDPOINT` set but empty, or any other URL: every `https` URL, VPC/private endpoints, private IPs or hostnames, even a host named `dynamodb` over https or on another port): the SDK default chain is used as is and is never probed or replaced by dummy credentials, however slow or failing the lookup is. A missing region (`AWS_REGION` or profile) makes the service fail at startup; missing or failing credentials fail on the call that needs them.
-- **`dev` encryption mode is for development only.** DEKs are wrapped with a static AES-256 master key supplied through an environment variable, with no rotation or KMS-backed protection. `dev` is the only mode implemented: any other `VAULT_ENCRYPTION_MODE` value is not rejected at startup, but storing and reading mappings then fails with an `unsupported encryption mode` error.
+- **`dev` encryption mode is for development only.** DEKs are wrapped with a static AES-256 master key supplied through an environment variable, with no rotation or KMS-backed protection. `dev` is the only mode implemented: any other `VAULT_ENCRYPTION_MODE` value is rejected at startup (the service exits with a configuration error; fail closed).
 - Losing or changing `VAULT_MASTER_KEY_B64` makes previously stored DEKs, and therefore all stored mappings, undecryptable.
 
 ### Production setup
@@ -179,7 +178,7 @@ Optionally enable native TTL on `expiresAt` (AWS form shown in "TTL and `expires
 | Mode | Selected by | Status |
 |------|-------------|--------|
 | `dev` | `VAULT_ENCRYPTION_MODE=dev` (or unset, which defaults to `dev`) | Implemented. DEKs are wrapped with the static AES-256 key in `VAULT_MASTER_KEY_B64` (`wrap_alg` = `DEV_AESGCM`). Development only. |
-| Production / KMS | `VAULT_ENCRYPTION_MODE=<something else>` | **Not implemented.** The service does not fail at startup, but every store or read of mappings fails with `unsupported encryption mode`. |
+| Production / KMS | `VAULT_ENCRYPTION_MODE=<something else>` | **Not implemented.** The service refuses to start (configuration error). |
 
 `VAULT_MASTER_KEY_B64` is the **static development key**, not a production key-management setup, and the service still requires it at startup whatever the mode. There is no KMS integration, key rotation or key ID in the code. Until a production mode exists, a deployment against real data is not supported; do not treat generating or storing this key in a secrets manager as making the vault production-ready. If you use `dev` mode in a controlled non-production environment, keep the key out of the repository and back it up: losing or changing it makes all stored mappings unrecoverable.
 
