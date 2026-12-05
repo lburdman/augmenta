@@ -6,11 +6,10 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"strconv"
-	"time"
 
 	internalhttp "github.com/lburdman/augmenta/services/ingestion-go/internal/http"
 	"github.com/lburdman/augmenta/services/ingestion-go/internal/audit"
+	"github.com/lburdman/augmenta/services/ingestion-go/internal/config"
 	"github.com/lburdman/augmenta/services/ingestion-go/internal/privacy"
 	"github.com/lburdman/augmenta/services/ingestion-go/internal/types"
 	"github.com/lburdman/augmenta/services/ingestion-go/internal/vault"
@@ -36,33 +35,31 @@ func main() {
 		log.Fatalf("failed to parse yaml configuration: %v", err)
 	}
 
+	if err := config.ValidateFlows(cfg); err != nil {
+		log.Fatalf("invalid flows configuration in %s: %v", configPath, err)
+	}
+
 	log.Printf("Loaded %d flows from config", len(cfg.Flows))
 
 	privacyURL := os.Getenv("PRIVACY_SERVICE_URL")
 	if privacyURL == "" {
 		privacyURL = "http://privacy-service:8000"
 	}
-	privacyTimeoutStr := os.Getenv("PRIVACY_TIMEOUT_MS")
-	privacyTimeout := 2000 // default 2s
-	if privacyTimeoutStr != "" {
-		if val, err := strconv.Atoi(privacyTimeoutStr); err == nil {
-			privacyTimeout = val
-		}
+	privacyTimeout, err := config.DurationMsFromEnv("PRIVACY_TIMEOUT_MS", 2000) // default 2s
+	if err != nil {
+		log.Fatalf("invalid configuration: %v", err)
 	}
 
 	llmGatewayURL := os.Getenv("LLM_GATEWAY_URL")
 	if llmGatewayURL == "" {
 		llmGatewayURL = "http://llm-gateway-go:7001"
 	}
-	llmTimeoutStr := os.Getenv("LLM_TIMEOUT_MS")
-	llmTimeout := 2000 // default 2s
-	if llmTimeoutStr != "" {
-		if val, err := strconv.Atoi(llmTimeoutStr); err == nil {
-			llmTimeout = val
-		}
+	llmTimeout, err := config.DurationMsFromEnv("LLM_TIMEOUT_MS", 2000) // default 2s
+	if err != nil {
+		log.Fatalf("invalid configuration: %v", err)
 	}
 
-	client := privacy.NewClient(privacyURL, llmGatewayURL, time.Duration(privacyTimeout)*time.Millisecond, time.Duration(llmTimeout)*time.Millisecond)
+	client := privacy.NewClient(privacyURL, llmGatewayURL, privacyTimeout, llmTimeout)
 
 	// Vault Initialization
 	// Unset defaults to the Compose DynamoDB Local; set to an empty value means real AWS DynamoDB.
@@ -71,12 +68,9 @@ func main() {
 	if vaultTableName == "" {
 		vaultTableName = "augmenta_vault"
 	}
-	vaultTimeoutStr := os.Getenv("VAULT_TIMEOUT_MS")
-	vaultTimeout := 0 // default unlimited context
-	if vaultTimeoutStr != "" {
-		if val, err := strconv.Atoi(vaultTimeoutStr); err == nil {
-			vaultTimeout = val
-		}
+	vaultTimeout, err := config.DurationMsFromEnv("VAULT_TIMEOUT_MS", 0) // default unlimited context
+	if err != nil {
+		log.Fatalf("invalid configuration: %v", err)
 	}
 
 	var vlt vault.Vault
@@ -106,7 +100,7 @@ func main() {
 			itemsTable = "augmenta_vault_items"
 		}
 
-		v, err := vault.NewDynamoVault(context.Background(), dynamoEndpoint, keysTable, itemsTable, time.Duration(vaultTimeout)*time.Millisecond, masterKey, encMode)
+		v, err := vault.NewDynamoVault(context.Background(), dynamoEndpoint, keysTable, itemsTable, vaultTimeout, masterKey, encMode)
 		if err != nil {
 			log.Fatalf("Failed to initialize vault: %v", err)
 		}
