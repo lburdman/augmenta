@@ -19,11 +19,17 @@ Routing configuration is defined in `/configs/flows.yaml`:
 flows:
   - tenantId: tenantA
     sourceId: demo
+    ttlSeconds: 3600
+    rehydrationPolicy: "on_success"
+    failClosed: true
     operators:
       DEFAULT:
-        type: replace
-        new_value: "<REDACTED>"
+        type: token
 ```
+
+Detected spans are replaced with a reversible token, `[[AUG:{ENTITY_TYPE}:{n}]]`.
+The original is never sent onward — it goes to the vault, encrypted, and comes
+back only on rehydration.
 
 ## Vault Envelope Encryption (Phase 4B)
 
@@ -205,8 +211,11 @@ Optionally enable native TTL on `expiresAt` (AWS form shown in "TTL and `expires
   "requestId": "uuid",
   "tenantId": "tenantA",
   "sourceId": "demo",
-  "anonymized_text": "Contact me at <REDACTED>",
-  "llm_output": "ECHO: Contact me at <REDACTED>",
+  "anonymized_text": "Contact me at [[AUG:EMAIL_ADDRESS:1]]",
+  "llm_output": "ECHO: Contact me at [[AUG:EMAIL_ADDRESS:1]]",
+  "rehydrated_output": "ECHO: Contact me at john.doe@example.com",
+  "rehydration": "performed",
+  "ttlSeconds": 3600,
   "provider": "echo"
 }
 ```
@@ -237,7 +246,7 @@ Optionally enable native TTL on `expiresAt` (AWS form shown in "TTL and `expires
   "tenantId": "any-string",
   "text": "string to anonymize",
   "operators": {
-     "DEFAULT": { "type": "replace", "new_value": "<REDACTED>" }
+     "DEFAULT": { "type": "token" }
   }
 }
 ```
